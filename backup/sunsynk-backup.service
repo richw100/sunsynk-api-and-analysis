@@ -1,0 +1,6 @@
+[Unit]
+Description=Back up the sunsynk data caches to S3
+
+[Service]
+Type=oneshot
+ExecStart=%h/sunsynk/backup/s3backup.sh

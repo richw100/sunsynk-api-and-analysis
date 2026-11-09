@@ -13,6 +13,11 @@ import com.richw.sunsynk.api.FuseAuthException
 import com.richw.sunsynk.api.FuseClient
 import com.richw.sunsynk.api.IndraAuthException
 import com.richw.sunsynk.api.IndraClient
+import com.richw.sunsynk.api.InvalidCredentialsException
+import com.richw.sunsynk.api.SunsynkEnergyClient
+import com.richw.sunsynk.analysis.EnergyMonth
+import java.io.File
+import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,8 +38,22 @@ data class SourceUi(
 
 /** Sign-in and download for the Fuse export meter (phone + SMS code) and the Indra EV
  *  charger (emailed link). Downloads are cached, so re-runs only fetch what is new. */
-class DataSourcesViewModel(context: Context) : ViewModel() {
+class DataSourcesViewModel(private val context: Context) : ViewModel() {
     private val store = DataSourceStore(context)
+    private val creds = CredentialStore(context)
+    private val inverterDir get() = File(context.getExternalFilesDir(null), "inverterData").also { it.mkdirs() }
+
+    private val backupStore = com.richw.sunsynk.backup.BackupStore(context)
+    private val _backup = MutableStateFlow(SourceUi())
+    val backup = _backup.asStateFlow()
+    val backupKeyId get() = backupStore.accessKeyId
+    val backupBucket get() = backupStore.bucket
+    val backupRegion get() = backupStore.region
+    val backupMonthly get() = backupStore.monthly
+
+    private val _sunsynk = MutableStateFlow(SourceUi())
+    val sunsynk = _sunsynk.asStateFlow()
+    val sunsynkUser get() = creds.username
 
     private val _fuse = MutableStateFlow(SourceUi())
     val fuse = _fuse.asStateFlow()
@@ -57,6 +76,12 @@ class DataSourcesViewModel(context: Context) : ViewModel() {
     private var pendingFuse: FuseClient? = null
 
     init {
+        _backup.value = SourceUi(step = if (backupStore.configured) SignInStep.SIGNED_IN else SignInStep.SIGNED_OUT,
+            summary = backupSummary())
+        _sunsynk.value = SourceUi(
+            step = if (creds.hasCredentials()) SignInStep.SIGNED_IN else SignInStep.SIGNED_OUT,
+            summary = sunsynkSummary(),
+        )
         val pending = store.fusePending?.takeIf { System.currentTimeMillis() - it.second < FUSE_OTP_LIFETIME_MS }
         if (pending != null) {
             pendingFuse = FuseClient(store.fuseDir, pending.first, onCookies = { store.fuseCookies = it })
@@ -87,6 +112,116 @@ class DataSourcesViewModel(context: Context) : ViewModel() {
             step = if (store.electroverseCookies.isNotEmpty()) SignInStep.SIGNED_IN else SignInStep.SIGNED_OUT,
             summary = electroverseSummary(),
         )
+    }
+
+    // ── S3 backup ─────────────────────────────────────────────────────────────
+
+    private fun backupSummary(): String = when {
+        !backupStore.configured -> "No S3 access key yet"
+        backupStore.lastResult.isNotBlank() -> backupStore.lastResult
+        else -> "Not backed up yet"
+    } + if (backupStore.configured && backupStore.monthly) " · monthly on Wi-Fi" else ""
+
+    fun backupSave(keyId: String, secret: String, bucket: String, region: String) {
+        backupStore.accessKeyId = keyId.trim()
+        if (secret.isNotBlank()) backupStore.secretAccessKey = secret.trim()   // blank keeps the saved one
+        backupStore.bucket = bucket.trim()
+        backupStore.region = region.trim().ifBlank { "eu-west-2" }
+        com.richw.sunsynk.backup.PhoneBackup.schedule(context)
+        _backup.value = _backup.value.copy(step = if (backupStore.configured) SignInStep.SIGNED_IN else SignInStep.SIGNED_OUT,
+            error = if (backupStore.configured) null else "Access key ID, secret and bucket are all needed",
+            message = if (backupStore.configured) "Saved" else "", summary = backupSummary())
+    }
+
+    /** Read an access-key CSV (as the AWS console downloads it) or JSON, then try to delete the
+     *  file so the secret isn't left lying in Downloads. Returns the parsed fields for the form. */
+    fun backupImport(uri: android.net.Uri): Map<String, String> = try {
+        val text = context.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() }
+        val fields = com.richw.sunsynk.backup.PhoneBackup.parseKeyFile(text)
+        val deleted = runCatching { android.provider.DocumentsContract.deleteDocument(context.contentResolver, uri) }
+            .getOrDefault(false)
+        _backup.value = _backup.value.copy(error = null, message = "Key read from the file" +
+            if (deleted) " (file deleted)" else " — delete the file now it has been read")
+        fields
+    } catch (e: Exception) {
+        _backup.value = _backup.value.copy(error = "Couldn't read the key: ${e.message}")
+        emptyMap()
+    }
+
+    fun backupSetMonthly(on: Boolean) {
+        backupStore.monthly = on
+        com.richw.sunsynk.backup.PhoneBackup.schedule(context)
+        _backup.value = _backup.value.copy(summary = backupSummary())
+    }
+
+    fun backupNow() = run(_backup) {
+        com.richw.sunsynk.backup.PhoneBackup.run(context) { p -> _backup.value = _backup.value.copy(progress = p) }
+        _backup.value.copy(busy = false, progress = "", summary = backupSummary())   // summary = the result line
+    }
+
+    // ── Sunsynk ───────────────────────────────────────────────────────────────
+
+    private fun sunsynkSummary(): String {
+        val days = inverterDir.listFiles()?.mapNotNull { f ->
+            Regex("day-(\\d{4}-\\d{2}-\\d{2})\\.json").matchEntire(f.name)?.groupValues?.get(1)
+        }?.sorted() ?: emptyList()
+        if (days.isEmpty()) return "No inverter data downloaded yet"
+        return "${days.size} days of inverter data, ${days.first()} to ${days.last()}"
+    }
+
+    /** Check the username and password against Sunsynk, and keep them only if they work. */
+    fun sunsynkSignIn(username: String, password: String) = run(_sunsynk) {
+        try {
+            SunsynkEnergyClient(username.trim(), password, cacheDir = inverterDir).login()
+        } catch (e: InvalidCredentialsException) {
+            return@run _sunsynk.value.copy(busy = false, error = e.message)
+        }
+        creds.username = username.trim()
+        creds.password = password
+        _sunsynk.value.copy(busy = false, step = SignInStep.SIGNED_IN, message = "Signed in to Sunsynk as ${username.trim()}")
+    }
+
+    /** Fetch every month and day the analysis would read (from Config's scan-from year) into
+     *  inverterData/, so the next run only reads the cache. Today and this month are always
+     *  refetched (they are never cached). */
+    fun sunsynkDownload() = run(_sunsynk) {
+        val client = SunsynkEnergyClient(creds.username, creds.password, cacheDir = inverterDir)
+        try {
+            client.login()
+        } catch (e: InvalidCredentialsException) {
+            return@run _sunsynk.value.copy(busy = false, step = SignInStep.SIGNED_OUT,
+                error = "Sunsynk rejected the saved username or password — sign in again")
+        }
+        val plantId = client.getInverters().firstOrNull()?.getAsJsonObject("plant")?.get("id")?.asString
+            ?: throw Exception("No inverters found on the Sunsynk account")
+        val today = LocalDate.now()
+        val thisMonth = today.toString().take(7)
+        var year = ConfigStore(context).load().scanFromYear
+        var months = 0
+        var days = 0
+        var hasYear = true
+        while (hasYear && year <= today.year) {
+            hasYear = false
+            for (month in 1..12) {
+                val key = "%04d-%02d".format(year, month)
+                if (key > thisMonth) break
+                _sunsynk.value = _sunsynk.value.copy(progress = "$key…")
+                val energyMonth = EnergyMonth(client.getEnergyMonthRaw(plantId, key).getAsJsonObject("data"))
+                val records = energyMonth.getLoad()?.records ?: continue
+                if (records.isEmpty()) continue
+                hasYear = true
+                months++
+                for (r in records) {
+                    if (r.time > today.toString()) continue
+                    _sunsynk.value = _sunsynk.value.copy(progress = r.time)
+                    client.getEnergyDayRaw(plantId, r.time)
+                    days++
+                }
+            }
+            year++
+        }
+        _sunsynk.value.copy(busy = false, progress = "", summary = sunsynkSummary(),
+            message = "$months months, $days days: ${client.fetched} downloaded, ${client.cached} from cache")
     }
 
     // ── Electroverse ──────────────────────────────────────────────────────────
@@ -287,6 +422,19 @@ class DataSourcesViewModel(context: Context) : ViewModel() {
         val months = client.collect { p -> _indra.value = _indra.value.copy(progress = p) }
         _indra.value.copy(busy = false, progress = "", summary = indraSummary(),
             message = "${months.size} months: ${client.fetched} downloaded, ${client.cached} from cache")
+    }
+
+    // ── Sync ──────────────────────────────────────────────────────────────────
+
+    /** Download every signed-in source at once (they run side by side; caches mean only new
+     *  data is fetched). Returns how many were started. */
+    fun syncAll(): Int {
+        val jobs = listOf(
+            _sunsynk to ::sunsynkDownload, _fuse to ::fuseDownload, _indra to ::indraDownload,
+            _eon to ::eonDownload, _electroverse to ::electroverseDownload,
+        ).filter { (flow, _) -> flow.value.step == SignInStep.SIGNED_IN && !flow.value.busy }
+        jobs.forEach { (_, download) -> download() }
+        return jobs.size
     }
 
     class Factory(private val context: Context) : ViewModelProvider.Factory {

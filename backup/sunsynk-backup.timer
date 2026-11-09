@@ -1,0 +1,11 @@
+[Unit]
+Description=Monthly sunsynk data backup to S3
+
+[Timer]
+# 1st of each month; Persistent runs a missed one when WSL next starts.
+OnCalendar=*-*-01 03:00
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

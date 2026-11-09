@@ -16,6 +16,8 @@ class SunsynkEnergyClient(
 ) : SunsynkClient(username, password, baseUrl) {
 
     private val today = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+    var fetched = 0; private set     // API calls made
+    var cached = 0; private set      // read from the cache instead
 
     suspend fun getEnergyMonthRaw(plantId: String, date: String): JsonObject {
         val monthKey = date.take(7)
@@ -36,9 +38,11 @@ class SunsynkEnergyClient(
         withContext(Dispatchers.IO) {
             val file = File(cacheDir, "$reqType-$date.json")
             if (file.exists()) {
+                cached++
                 return@withContext JsonParser.parseString(file.readText()).asJsonObject
             }
             val body = get(path)
+            fetched++
             if (date != today.take(date.length)) {
                 file.writeText(body.toString())
             }

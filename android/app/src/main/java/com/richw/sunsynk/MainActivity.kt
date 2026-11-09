@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
         val tariffStore = TariffStore(this)
         val prefsStore = PrefsStore(this)
         val defaultSettings = configStore.load()
+        com.richw.sunsynk.backup.PhoneBackup.schedule(this)   // monthly S3 backup, if set up
 
         setContent {
             var themeMode by remember { mutableStateOf(prefsStore.themeMode) }
@@ -97,6 +98,8 @@ fun App(
     val scope = rememberCoroutineScope()
     val vm: AnalysisViewModel = viewModel(factory = AnalysisViewModel.Factory(context))
     val state by vm.state.collectAsStateWithLifecycle()
+    // Activity-scoped so the front page's Sync and the Data sources screen share one state.
+    val sourcesVm: DataSourcesViewModel = viewModel(factory = DataSourcesViewModel.Factory(context))
 
     var settings by remember { mutableStateOf(defaultSettings) }
     var username by remember { mutableStateOf(credStore.username) }
@@ -127,6 +130,22 @@ fun App(
             val evVm: EvSavingsViewModel = viewModel(factory = EvSavingsViewModel.Factory(context))
             // A finished analysis run saves new charging days: pick them up for the EV tab.
             LaunchedEffect(state) { if (state is AnalysisState.Done) evVm.onShown() }
+            val sunsynkUi by sourcesVm.sunsynk.collectAsStateWithLifecycle()
+            // Credentials changed under Data sources: use them for the next analysis run.
+            LaunchedEffect(sunsynkUi.step) {
+                username = credStore.username
+                password = credStore.password
+            }
+            val fuseUi by sourcesVm.fuse.collectAsStateWithLifecycle()
+            val indraUi by sourcesVm.indra.collectAsStateWithLifecycle()
+            val eonUi by sourcesVm.eon.collectAsStateWithLifecycle()
+            val electroverseUi by sourcesVm.electroverse.collectAsStateWithLifecycle()
+            val sources = listOf("Sunsynk" to sunsynkUi, "Fuse" to fuseUi, "Indra" to indraUi, "E.ON Next" to eonUi,
+                "Electroverse" to electroverseUi)
+            var syncNote by rememberSaveable { mutableStateOf("") }
+            // New Electroverse receipts feed the EV tab's public charging.
+            val syncing = sources.any { it.second.busy }
+            LaunchedEffect(syncing) { if (!syncing) evVm.onShown() }
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) {
                     if (tab == 1) {
@@ -143,10 +162,15 @@ fun App(
                             isExporting = isExporting,
                             onRunAnalysis = { vm.runAnalysis(settings, username, password) },
                             onCancel = { vm.cancel() },
-                            onEditCredentials = { navController.navigate("login") },
                             onViewResult = { navController.navigate("results") },
                             onEditConfig = { navController.navigate("config") },
                             onDataSources = { navController.navigate("sources") },
+                            sources = sources,
+                            syncNote = syncNote,
+                            onSync = {
+                                syncNote = if (sourcesVm.syncAll() == 0)
+                                    "No data sources are signed in — sign in under Configure data sources" else ""
+                            },
                             onExport = {
                                 if (!isExporting) {
                                     isExporting = true
@@ -183,7 +207,6 @@ fun App(
             }
         }
         composable("sources") {
-            val sourcesVm: DataSourcesViewModel = viewModel(factory = DataSourcesViewModel.Factory(context))
             DataSourcesScreen(vm = sourcesVm, onBack = { navController.popBackStack() })
         }
         composable("results") {

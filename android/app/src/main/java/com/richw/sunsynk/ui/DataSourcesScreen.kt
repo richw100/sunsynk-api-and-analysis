@@ -12,6 +12,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.richw.sunsynk.DataSourcesViewModel
@@ -21,10 +22,12 @@ import com.richw.sunsynk.SourceUi
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DataSourcesScreen(vm: DataSourcesViewModel, onBack: () -> Unit) {
+    val sunsynk by vm.sunsynk.collectAsStateWithLifecycle()
     val fuse by vm.fuse.collectAsStateWithLifecycle()
     val indra by vm.indra.collectAsStateWithLifecycle()
     val eon by vm.eon.collectAsStateWithLifecycle()
     val electroverse by vm.electroverse.collectAsStateWithLifecycle()
+    val backup by vm.backup.collectAsStateWithLifecycle()
     var evSignIn by remember { mutableStateOf(false) }
     if (evSignIn) {
         ElectroverseSignIn(
@@ -48,10 +51,12 @@ fun DataSourcesScreen(vm: DataSourcesViewModel, onBack: () -> Unit) {
             modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            SunsynkCard(vm, sunsynk)
             FuseCard(vm, fuse)
             IndraCard(vm, indra)
             EonCard(vm, eon)
             ElectroverseCard(vm, electroverse, onSignIn = { evSignIn = true })
+            BackupCard(vm, backup)
         }
     }
 }
@@ -70,6 +75,89 @@ private fun SourceCard(title: String, subtitle: String, ui: SourceUi, content: @
             }
             if (ui.message.isNotBlank()) Text(ui.message, style = MaterialTheme.typography.bodySmall)
             ui.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+}
+
+@Composable
+private fun BackupCard(vm: DataSourcesViewModel, ui: SourceUi) {
+    var keyId by rememberSaveable { mutableStateOf(vm.backupKeyId) }
+    var secret by remember { mutableStateOf("") }
+    var bucket by rememberSaveable { mutableStateOf(vm.backupBucket) }
+    var region by rememberSaveable { mutableStateOf(vm.backupRegion) }
+    var monthly by rememberSaveable { mutableStateOf(vm.backupMonthly) }
+    var editing by rememberSaveable { mutableStateOf(ui.step != SignInStep.SIGNED_IN) }
+    val picker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        val f = vm.backupImport(uri)
+        f["accessKeyId"]?.let { keyId = it }
+        f["secretAccessKey"]?.let { secret = it }
+        f["bucket"]?.let { bucket = it }
+        f["region"]?.let { region = it }
+    }
+    SourceCard(
+        "Backup to S3",
+        "Zips this phone's downloaded data, inverter data and settings and uploads it to your S3 bucket " +
+            "under ${com.richw.sunsynk.backup.PhoneBackup.PREFIX}, keeping the newest " +
+            "${com.richw.sunsynk.backup.PhoneBackup.KEEP}. Use an access key that can only reach that folder.",
+        ui,
+    ) {
+        if (ui.step == SignInStep.SIGNED_IN && !editing) {
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text("Back up monthly (on Wi-Fi)", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                Switch(monthly, { monthly = it; vm.backupSetMonthly(it) })
+            }
+            Button(onClick = vm::backupNow, enabled = !ui.busy, modifier = Modifier.fillMaxWidth()) {
+                Text("Back up now")
+            }
+            TextButton(onClick = { editing = true }, enabled = !ui.busy) { Text("Change key or bucket") }
+        } else {
+            OutlinedButton(onClick = { picker.launch(arrayOf("text/*", "application/json", "application/octet-stream")) },
+                modifier = Modifier.fillMaxWidth()) { Text("Import access-key file (.csv / .json)") }
+            OutlinedTextField(keyId, { keyId = it }, label = { Text("Access key ID") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(secret, { secret = it }, singleLine = true,
+                label = { Text(if (ui.step == SignInStep.SIGNED_IN) "Secret access key (blank = keep)" else "Secret access key") },
+                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(bucket, { bucket = it }, label = { Text("Bucket") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(region, { region = it }, label = { Text("Region") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            Button(onClick = { vm.backupSave(keyId, secret, bucket, region); secret = ""; editing = false },
+                enabled = keyId.isNotBlank() && bucket.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Save") }
+            if (ui.step == SignInStep.SIGNED_IN) TextButton(onClick = { editing = false }) { Text("Cancel") }
+        }
+    }
+}
+
+@Composable
+private fun SunsynkCard(vm: DataSourcesViewModel, ui: SourceUi) {
+    var username by rememberSaveable { mutableStateOf(vm.sunsynkUser) }
+    var password by remember { mutableStateOf("") }
+    var editing by rememberSaveable { mutableStateOf(false) }
+    SourceCard(
+        "Sunsynk — inverter",
+        "PV, load, battery and grid every 5 minutes: the data every analysis is built on. " +
+            "Downloaded days are cached, so the analysis only reads them from the phone.",
+        ui,
+    ) {
+        if (ui.step == SignInStep.SIGNED_IN && !editing) {
+            Text("Signed in as ${vm.sunsynkUser}", style = MaterialTheme.typography.bodySmall)
+            Button(onClick = vm::sunsynkDownload, enabled = !ui.busy, modifier = Modifier.fillMaxWidth()) {
+                Text("Download inverter data")
+            }
+            TextButton(onClick = { editing = true }, enabled = !ui.busy) { Text("Change account") }
+        } else {
+            OutlinedTextField(username, { username = it }, label = { Text("Username (email)") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(password, { password = it }, label = { Text("Password") }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
+            Button(onClick = { vm.sunsynkSignIn(username, password); editing = false },
+                enabled = !ui.busy && username.isNotBlank() && password.isNotBlank(),
+                modifier = Modifier.fillMaxWidth()) { Text("Sign in") }
+            if (editing) TextButton(onClick = { editing = false }) { Text("Cancel") }
         }
     }
 }

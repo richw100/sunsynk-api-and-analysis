@@ -6,7 +6,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -14,6 +13,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.richw.sunsynk.AppSettings
 import com.richw.sunsynk.AnalysisState
+import com.richw.sunsynk.SignInStep
+import com.richw.sunsynk.SourceUi
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -24,10 +25,12 @@ fun MainScreen(
     isExporting: Boolean = false,
     onRunAnalysis: () -> Unit,
     onCancel: () -> Unit,
-    onEditCredentials: () -> Unit,
     onViewResult: () -> Unit,
     onEditConfig: () -> Unit,
     onDataSources: () -> Unit = {},
+    sources: List<Pair<String, SourceUi>> = emptyList(),
+    syncNote: String = "",
+    onSync: () -> Unit = {},
     onExport: () -> Unit = {},
 ) {
     Scaffold(
@@ -47,9 +50,6 @@ fun MainScreen(
                     }
                     IconButton(onClick = onEditConfig) {
                         Icon(Icons.Default.Edit, contentDescription = "Edit config")
-                    }
-                    IconButton(onClick = onEditCredentials) {
-                        Icon(Icons.Default.Settings, contentDescription = "Credentials")
                     }
                 },
             )
@@ -96,9 +96,36 @@ fun MainScreen(
             }
 
             Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = onDataSources, modifier = Modifier.fillMaxWidth()) {
-                Text("Data sources: Fuse meter & Indra EV charger")
+            val syncing = sources.any { it.second.busy }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = onDataSources, modifier = Modifier.weight(1f)) {
+                    Text("Configure data sources")
+                }
+                Button(onClick = onSync, enabled = !syncing) {
+                    if (syncing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text("Sync")
+                }
             }
+            if (syncNote.isNotBlank()) {
+                Text(syncNote, style = MaterialTheme.typography.bodySmall)
+            }
+            // What the last sync did (or is doing) for each signed-in source.
+            sources.filter { (_, ui) -> ui.step == SignInStep.SIGNED_IN || ui.busy || ui.error != null }
+                .forEach { (name, ui) ->
+                    val line = when {
+                        ui.busy -> ui.progress.ifBlank { "syncing…" }
+                        ui.error != null -> ui.error
+                        else -> ui.message
+                    }
+                    if (line.isNotBlank()) {
+                        Text("$name: $line", style = MaterialTheme.typography.bodySmall,
+                            color = if (ui.error != null && !ui.busy) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
 
             Spacer(Modifier.height(16.dp))
 
