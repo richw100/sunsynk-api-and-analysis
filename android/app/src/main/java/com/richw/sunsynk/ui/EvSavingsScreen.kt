@@ -60,6 +60,7 @@ fun EvSavingsScreen(vm: EvSavingsViewModel) {
                 items(r.months.reversed()) { MonthRow(it) }
             }
             state.notice?.let { n -> item { Text(n, style = MaterialTheme.typography.bodyMedium) } }
+            if (r != null && (state.mileage != null || state.mileageNote != null)) item { MileageCard(state) }
             item { PublicCard(state, vm) }
             item { SettingsCard(state, vm) }
         }
@@ -94,6 +95,11 @@ private fun SummaryCard(state: EvSavingsUiState) {
             }
             if (y.days > 0) Text("Last 12 full months: ${money(y.saved)} saved over %,.0f miles".format(y.miles),
                 style = MaterialTheme.typography.bodyMedium)
+            state.mileage?.let { c -> c.diffPct?.let { d ->
+                Text("Odometers: %,.0f miles %s–%s vs %,.0f estimated (%+.1f%%)".format(c.odometer, c.from, c.to, c.estimated, d),
+                    style = MaterialTheme.typography.bodySmall)
+            } }
+            state.efficiencyNote?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             HorizontalDivider(Modifier.padding(vertical = 6.dp))
             val last = r.months.last()
             if (last.miles > 0) Text("${last.month}: ${pence(last.evCost * 100 / last.miles)}/mile electric vs " +
@@ -138,6 +144,65 @@ private fun MonthRow(m: EvMonth) {
     }
 }
 
+/** Estimated (charging) miles per month against the odometer readings shared by the OBD app. */
+@Composable
+private fun MileageCard(state: EvSavingsUiState) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val r = state.result ?: return
+    val c = state.mileage
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth().clickable { open = !open }, verticalAlignment = Alignment.CenterVertically) {
+                Text("Mileage check", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Icon(if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
+            }
+            state.mileageNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            if (c == null) return@Column
+            c.diffPct?.let { d ->
+                Text("Over %s–%s the odometers show %,.0f miles; charging estimates %,.0f (%+.1f%%).".format(
+                    c.from, c.to, c.odometer, c.estimated, d), style = MaterialTheme.typography.bodyMedium)
+            }
+            if (!open) return@Column
+            Text("Months: estimate vs odometer. ~ = spread across readings over ${com.richw.sunsynk.analysis.MileageCheck.MAX_GAP_DAYS} " +
+                "days apart, so only the total over the gap is exact; ? = not every car's odometer covers the month. " +
+                "Charging often lands a day after the driving, so single months can differ either way.",
+                style = MaterialTheme.typography.bodySmall)
+            Row(Modifier.fillMaxWidth()) {
+                listOf("Month" to 1.2f, "Est" to 1f, "Odo" to 1f, "Diff" to 1f).forEach { (h, w) ->
+                    Text(h, Modifier.weight(w), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                }
+            }
+            r.months.reversed().forEach { m ->
+                val o = c.byMonth[m.month] ?: return@forEach
+                val s = MaterialTheme.typography.bodySmall
+                Row(Modifier.fillMaxWidth()) {
+                    Text(m.month, Modifier.weight(1.2f), style = s)
+                    Text("%,.0f".format(m.miles), Modifier.weight(1f), style = s)
+                    Text("%,.0f%s".format(o.miles, when { !o.complete -> "?"; o.interpolated -> "~"; else -> "" }), Modifier.weight(1f), style = s)
+                    Text(if (o.miles > 0) "%+.0f%%".format((m.miles - o.miles) * 100 / o.miles) else "—", Modifier.weight(1f), style = s)
+                }
+            }
+            HorizontalDivider()
+            Text("Odometer readings (from the OBD app)", style = MaterialTheme.typography.labelLarge)
+            val fmt = DateTimeFormatter.ofPattern("d MMM yyyy HH:mm")
+            state.odometer.groupBy { it.car }.forEach { (car, pts) ->
+                Text(if (car == "kona") "Kona" else if (car == "fiat500e") "Fiat 500e" else car,
+                    style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                // OBD readings can be many: show the hand-entered ones and the latest OBD reading.
+                val shown = pts.filter { it.source != "obd" } + listOfNotNull(pts.lastOrNull { it.source == "obd" })
+                shown.sortedBy { it.timeMs }.forEach { p ->
+                    Text("%s  %,.0f mi%s  %s%s".format(fmt.format(Instant.ofEpochMilli(p.timeMs).atZone(ZoneId.systemDefault())),
+                        p.miles, p.socPct?.let { " (%.0f%%)".format(it) } ?: "",
+                        when (p.source) { "start" -> "start"; "obd" -> "OBD"; else -> "dash" },
+                        if (p.note.isNotBlank()) ": ${p.note}" else ""), style = MaterialTheme.typography.bodySmall)
+                }
+                val obd = pts.count { it.source == "obd" }
+                if (obd > 1) Text("…and ${obd - 1} earlier OBD readings", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
 @Composable
 private fun SettingsCard(state: EvSavingsUiState, vm: EvSavingsViewModel) {
     var open by rememberSaveable { mutableStateOf(state.stations.isEmpty()) }
@@ -164,6 +229,8 @@ private fun CarFields(cfg: EvSavingsConfig, onSave: (EvSavingsConfig) -> Unit) {
     var mpg by remember(cfg) { mutableStateOf(cfg.mpg.toString()) }
     var mpk by remember(cfg) { mutableStateOf(cfg.milesPerKwh.toString()) }
     var eff by remember(cfg) { mutableStateOf((cfg.chargeEfficiency * 100).toString()) }
+    var swing by remember(cfg) { mutableStateOf("%.0f".format(cfg.seasonalSwing * 100)) }
+    var perCharge by remember(cfg) { mutableStateOf(cfg.perChargeEfficiency) }
     var extra by remember(cfg) { mutableStateOf(cfg.beforeCharger.joinToString("\n") { "${it.month} ${it.kwh} ${it.rate}" }) }
     val num = KeyboardOptions(keyboardType = KeyboardType.Decimal)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -171,10 +238,23 @@ private fun CarFields(cfg: EvSavingsConfig, onSave: (EvSavingsConfig) -> Unit) {
         OutlinedTextField(mpk, { mpk = it }, Modifier.weight(1f), label = { Text("EV mi/kWh") }, singleLine = true, keyboardOptions = num)
         OutlinedTextField(eff, { eff = it }, Modifier.weight(1f), label = { Text("Charging %") }, singleLine = true, keyboardOptions = num)
     }
+    Row(Modifier.fillMaxWidth().clickable { perCharge = !perCharge }, verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(perCharge, { perCharge = it })
+        Text("Use each charge's efficiency from the OBD app (Charging % where it has none)",
+            style = MaterialTheme.typography.bodyMedium)
+    }
+    OutlinedTextField(swing, { swing = it }, Modifier.fillMaxWidth(), label = { Text("Seasonal mi/kWh swing ±%") }, singleLine = true,
+        keyboardOptions = num, supportingText = {
+            val s = swing.toDoubleOrNull(); val m = mpk.toDoubleOrNull()
+            Text(if (s != null && m != null && s > 0) "EV mi/kWh is the year's average: %.2f in mid-July, %.2f in mid-January".format(
+                m * (1 + s / 100), m * (1 - s / 100)) else "0 = the same all year")
+        })
     OutlinedTextField(extra, { extra = it }, Modifier.fillMaxWidth(), label = { Text("Charging before the charger: month kWh p/kWh") },
         minLines = 2)
     val parsed = runCatching {
         cfg.copy(mpg = mpg.toDouble(), milesPerKwh = mpk.toDouble(), chargeEfficiency = eff.toDouble() / 100,
+            perChargeEfficiency = perCharge,
+            seasonalSwing = swing.toDouble().also { require(it in 0.0..50.0) } / 100,
             beforeCharger = extra.lines().filter { it.isNotBlank() }.map { l ->
                 val (m, k, p) = l.trim().split(Regex("\\s+"))
                 require(Regex("\\d{4}-\\d{2}").matches(m))

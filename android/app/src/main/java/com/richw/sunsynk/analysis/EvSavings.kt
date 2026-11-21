@@ -11,6 +11,13 @@ data class EvSavingsConfig(
     val mpg: Double = 50.0,                 // the petrol car it replaces (UK gallons)
     val milesPerKwh: Double = 3.9,          // the EVs, as the car reports it (battery side)
     val chargeEfficiency: Double = 0.9,     // AC charging: kWh into the battery per kWh at the charger
+    /** Seasonal change in [milesPerKwh] (fraction): mid-July is this much above it, mid-January this
+     *  much below, on a cosine through the year; [milesPerKwh] stays the annual average. 0 = flat. */
+    val seasonalSwing: Double = 0.0,
+    /** Use each home charge's own efficiency from the OBD app, where it has one, instead of [chargeEfficiency]. */
+    val perChargeEfficiency: Boolean = true,
+    /** First month ("yyyy-MM") of the odometer mileage check; null = the month after the first one charged. */
+    val mileageFrom: String? = null,
     /** Charging the charger never saw (e.g. before it was fitted), from bills: one entry per month. */
     val beforeCharger: List<ExtraCharge> = emptyList(),
     /** One-off EV credits (e.g. a supplier's free-miles bonus), taken off that month's charging cost. */
@@ -75,7 +82,14 @@ data class EvCredit(val month: String, val amount: Double, val note: String = ""
 
 /** One day of home charging: kWh at the charger and what it cost (£, incl. export given up). */
 data class EvDay(val date: String, val kwh: Double, val cost: Double, val public: Boolean = false,
-                 val mpg: Double? = null, val milesPerKwh: Double? = null, val pence: Double? = null)   // per-charge overrides
+                 val mpg: Double? = null, val milesPerKwh: Double? = null, val pence: Double? = null,   // per-charge overrides
+                 /** That day's charging efficiency (pack ÷ wall kWh) from the OBD app; null = the setting. */
+                 val efficiency: Double? = null)
+
+/** One home charge's charging efficiency from the OBD app: measured, or its fitted model's estimate. */
+data class ChargeEfficiency(val id: String, val car: String?, val startMs: Long, val endMs: Long?,
+                            val powerOnMs: Long?, val powerOffMs: Long?, val wallKwh: Double,
+                            val efficiency: Double, val basis: String)
 
 data class EvMonth(
     val month: String, val kwh: Double, val miles: Double, val evCost: Double,
@@ -279,11 +293,48 @@ object EvSavings {
     /** Estimated petrol cost (£) of one public charge's miles: kWh × mi/kWh, at its mpg and fuel price
      *  (per-charge, else the public defaults, else [localPence] for its date). */
     fun publicRowPetrol(r: PublicRow, cfg: EvSavingsConfig, localPence: Double?): Double? {
-        val mpk = r.milesPerKwh ?: cfg.publicMilesPerKwh ?: cfg.chargeEfficiency * cfg.milesPerKwh
+        val mpk = r.milesPerKwh ?: cfg.publicMilesPerKwh ?: cfg.chargeEfficiency * milesPerKwhOn(cfg, r.date)
         val mpg = r.mpg ?: cfg.publicMpg ?: cfg.mpg
         val pence = r.fuelPrice?.let { it * 100 * (if (r.fuelCurrency == "EUR") cfg.eurToGbp else 1.0) }
             ?: publicPence(cfg) ?: localPence ?: return null
         return r.kwh * mpk / mpg * LITRES_PER_GALLON * pence / 100
+    }
+
+    /**
+     * Each local date's charging efficiency from [charges]: every charge's wall kWh is spread evenly
+     * over the time the charger delivered power (else plug-in to unplug) and split between dates,
+     * then each date's efficiency is its pack kWh ÷ its wall kWh.
+     */
+    fun dailyEfficiency(charges: List<ChargeEfficiency>, zone: ZoneId = ZONE): Map<String, Double> {
+        val wall = HashMap<String, Double>(); val pack = HashMap<String, Double>()
+        for (c in charges) {
+            if (c.wallKwh <= 0 || c.efficiency !in 0.5..1.0) continue
+            val a = c.powerOnMs ?: c.startMs
+            val b = (c.powerOffMs ?: c.endMs)?.takeIf { it > a } ?: a
+            var t = a
+            while (true) {
+                val day = Instant.ofEpochMilli(t).atZone(zone).toLocalDate()
+                val next = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+                val end = minOf(next, b)
+                val share = if (b == a) 1.0 else (end - t).toDouble() / (b - a)
+                val k = day.toString()
+                wall[k] = (wall[k] ?: 0.0) + c.wallKwh * share
+                pack[k] = (pack[k] ?: 0.0) + c.wallKwh * share * c.efficiency
+                if (end >= b) break
+                t = end
+            }
+        }
+        return wall.filterValues { it > 0 }.mapValues { (k, w) -> pack.getValue(k) / w }
+    }
+
+    /** Day of the year mi/kWh peaks (15 July), half a year from the trough (mid-January). */
+    const val SEASON_PEAK_DAY = 196
+
+    /** [EvSavingsConfig.milesPerKwh] on [date] ("yyyy-MM-dd"), with the seasonal swing applied. */
+    fun milesPerKwhOn(cfg: EvSavingsConfig, date: String): Double {
+        if (cfg.seasonalSwing == 0.0) return cfg.milesPerKwh
+        val day = runCatching { LocalDate.parse(date.take(10)).dayOfYear }.getOrNull() ?: return cfg.milesPerKwh
+        return cfg.milesPerKwh * (1 + cfg.seasonalSwing * Math.cos(2 * Math.PI * (day - SEASON_PEAK_DAY) / 365.25))
     }
 
     /** The fixed public fuel price in pence per litre (in £), or null to use local prices. */
@@ -336,7 +387,7 @@ object EvSavings {
             var pubMiles = 0.0; var pubPetrol = 0.0
             for ((d, p) in list) {
                 val mi = d.kwh * (d.milesPerKwh ?: (if (d.public) cfg.publicMilesPerKwh else null)
-                    ?: cfg.chargeEfficiency * cfg.milesPerKwh)
+                    ?: (d.efficiency ?: cfg.chargeEfficiency) * milesPerKwhOn(cfg, d.date))
                 val l = mi / (d.mpg ?: (if (d.public) cfg.publicMpg else null) ?: cfg.mpg) * LITRES_PER_GALLON
                 val pence = d.pence ?: (if (d.public) publicPence(cfg) else null) ?: p.pence
                 miles += mi; litres += l; petrol += l * pence / 100

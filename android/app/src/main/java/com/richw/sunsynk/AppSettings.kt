@@ -142,6 +142,9 @@ fun parseEvSavings(obj: JsonObject?): com.richw.sunsynk.analysis.EvSavingsConfig
         mpg = obj.get("mpg")?.asDouble ?: d.mpg,
         milesPerKwh = obj.get("milesPerKwh")?.asDouble ?: d.milesPerKwh,
         chargeEfficiency = obj.get("chargeEfficiency")?.asDouble ?: d.chargeEfficiency,
+        seasonalSwing = obj.get("seasonalSwing")?.asDouble ?: d.seasonalSwing,
+        perChargeEfficiency = obj.get("perChargeEfficiency")?.asBoolean ?: d.perChargeEfficiency,
+        mileageFrom = obj.get("mileageFrom")?.takeUnless { it.isJsonNull }?.asString,
         beforeCharger = obj.getAsJsonArray("beforeCharger")?.map {
             val o = it.asJsonObject
             com.richw.sunsynk.analysis.ExtraCharge(o.get("month").asString, o.get("kwh").asDouble, o.get("rate").asDouble)
@@ -172,6 +175,9 @@ fun evSavingsToJson(c: com.richw.sunsynk.analysis.EvSavingsConfig) = JsonObject(
     addProperty("mpg", c.mpg)
     addProperty("milesPerKwh", c.milesPerKwh)
     addProperty("chargeEfficiency", c.chargeEfficiency)
+    addProperty("seasonalSwing", c.seasonalSwing)
+    addProperty("perChargeEfficiency", c.perChargeEfficiency)
+    c.mileageFrom?.let { addProperty("mileageFrom", it) }
     add("beforeCharger", JsonArray().apply {
         c.beforeCharger.forEach { e -> add(JsonObject().apply {
             addProperty("month", e.month); addProperty("kwh", e.kwh); addProperty("rate", e.rate) }) }

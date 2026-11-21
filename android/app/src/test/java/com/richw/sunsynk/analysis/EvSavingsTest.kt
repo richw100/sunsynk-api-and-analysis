@@ -88,6 +88,40 @@ class EvSavingsTest {
     }
 
     @Test
+    fun dailyEfficiencySplitsAChargeAcrossMidnightByTime() {
+        val z = EvSavings.ZONE
+        fun t(s: String) = java.time.LocalDateTime.parse(s).atZone(z).toInstant().toEpochMilli()
+        // 22:00–04:00 at 90%: a third on the 1st, two thirds on the 2nd; then a 06:00 one at 80%.
+        val night = ChargeEfficiency("a", "kona", t("2026-01-01T21:00"), t("2026-01-02T07:00"),
+            t("2026-01-01T22:00"), t("2026-01-02T04:00"), 30.0, 0.9, "measured")
+        val day = ChargeEfficiency("b", "fiat500e", t("2026-01-02T06:00"), t("2026-01-02T08:00"),
+            null, null, 10.0, 0.8, "weather")
+        val d = EvSavings.dailyEfficiency(listOf(night, day), z)
+        assertEquals(0.9, d.getValue("2026-01-01"), 1e-9)
+        assertEquals((20 * 0.9 + 10 * 0.8) / 30, d.getValue("2026-01-02"), 1e-9)
+        // A day's own efficiency replaces the setting.
+        val cfg = EvSavingsConfig(milesPerKwh = 4.0, chargeEfficiency = 0.5)
+        val r = EvSavings.calculate(listOf(EvDay("2026-01-01", 10.0, 1.0, efficiency = 0.9), EvDay("2026-01-03", 10.0, 1.0)),
+            cfg, listOf(LocalDate.of(2025, 12, 29) to 140.0), emptyMap(), 0, LocalDate.of(2026, 2, 1))
+        assertEquals(10 * 0.9 * 4 + 10 * 0.5 * 4, r.months.single().miles, 1e-9)
+    }
+
+    @Test
+    fun seasonalSwingPeaksInJulyAndAveragesOut() {
+        val cfg = EvSavingsConfig(milesPerKwh = 4.0, seasonalSwing = 0.15)
+        assertEquals(4.6, EvSavings.milesPerKwhOn(cfg, "2025-07-15"), 1e-6)
+        assertEquals(3.4, EvSavings.milesPerKwhOn(cfg, "2025-01-13"), 0.001)
+        assertEquals(4.0, EvSavings.milesPerKwhOn(cfg.copy(seasonalSwing = 0.0), "2025-01-13"), 0.0)
+        val year = (0 until 365).map { LocalDate.of(2025, 1, 1).plusDays(it.toLong()).toString() }
+        assertEquals(4.0, year.map { EvSavings.milesPerKwhOn(cfg, it) }.average(), 0.001)
+        // A January charge buys fewer miles than the flat rate.
+        val n = listOf(LocalDate.of(2025, 1, 6) to 140.0)
+        val jan = EvSavings.calculate(listOf(EvDay("2025-01-13", 10.0, 1.0)), cfg.copy(chargeEfficiency = 1.0), n,
+            emptyMap(), 0, LocalDate.of(2025, 2, 1)).months.single()
+        assertEquals(34.0, jan.miles, 0.01)
+    }
+
+    @Test
     fun creditsComeOffTheirMonthsChargingCost() {
         val n = listOf(LocalDate.of(2025, 1, 6) to 140.0)
         val cfg = EvSavingsConfig(credits = listOf(EvCredit("2025-03", 30.0, "bonus"), EvCredit("2025-03", 5.0),

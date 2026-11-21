@@ -1,6 +1,6 @@
 """analysis/ev_savings.py (parity with android EvSavingsTest)."""
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -71,6 +71,15 @@ def test_calculate_miles_litres_savings_and_credits():
     assert ev.saved(ev.total(r['months'])) == pytest.approx(sum(ev.saved(m) for m in r['months']))
     assert ev.saved(ev.last_12(r['months'], date(2025, 7, 1))) == pytest.approx(ev.saved(ev.total(r['months'])))
     assert r['latest'][1] == 'national'
+
+
+def test_seasonal_swing_peaks_in_july_and_averages_out():
+    cfg = {**ev.DEFAULTS, 'milesPerKwh': 4.0, 'seasonalSwing': 0.15}
+    assert abs(ev.miles_per_kwh_on(cfg, '2025-07-15') - 4.6) < 1e-6
+    assert abs(ev.miles_per_kwh_on(cfg, '2025-01-13') - 3.4) < 0.001
+    assert ev.miles_per_kwh_on({**cfg, 'seasonalSwing': 0.0}, '2025-01-13') == 4.0
+    year = [(date(2025, 1, 1) + timedelta(days=i)).isoformat() for i in range(365)]
+    assert abs(sum(ev.miles_per_kwh_on(cfg, d) for d in year) / 365 - 4.0) < 0.001
 
 
 def test_stations_keep_the_big_four_and_history_merges():

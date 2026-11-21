@@ -23,6 +23,7 @@ evSavings.stations in git-ignored config.local.json (they reveal the area). Each
 older changes are kept; prices are refetched when over 12 hours old.
 """
 import json
+import math
 import os
 import re
 from collections import defaultdict
@@ -41,7 +42,7 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHT
               'Chrome/124.0 Safari/537.36')
 SUPERMARKETS = re.compile('TESCO|ASDA|SAINSBURY|MORRISON', re.IGNORECASE)
 NOT_SUPERMARKET = re.compile('DAILY', re.IGNORECASE)        # Morrisons Daily: franchised garages
-DEFAULTS = {'mpg': 50.0, 'milesPerKwh': 3.9, 'chargeEfficiency': 0.9, 'beforeCharger': [], 'credits': [],
+DEFAULTS = {'mpg': 50.0, 'milesPerKwh': 3.9, 'chargeEfficiency': 0.9, 'seasonalSwing': 0.0, 'beforeCharger': [], 'credits': [],
             'stations': [], 'fuelDataDir': 'fuelData'}
 
 
@@ -207,6 +208,18 @@ def saved(m: dict) -> float:
     return m['petrol_cost'] - (m['ev_cost'] - m['credit'])
 
 
+SEASON_PEAK_DAY = 196   # mi/kWh peaks on 15 July, half a year from the mid-January trough
+
+
+def miles_per_kwh_on(cfg: dict, day: str) -> float:
+    """milesPerKwh on `day`: the annual average, scaled by seasonalSwing on a cosine peaking mid-July."""
+    swing = cfg.get('seasonalSwing') or 0.0
+    if not swing:
+        return cfg['milesPerKwh']
+    doy = date.fromisoformat(day[:10]).timetuple().tm_yday
+    return cfg['milesPerKwh'] * (1 + swing * math.cos(2 * math.pi * (doy - SEASON_PEAK_DAY) / 365.25))
+
+
 def calculate(days: list, cfg: dict, national: list, local: dict, station_count: int,
               today: date | None = None) -> dict:
     """Monthly miles, charging £, petrol £ and saving. `days` = [(date, kWh, £)]."""
@@ -219,7 +232,7 @@ def calculate(days: list, cfg: dict, national: list, local: dict, station_count:
         price = petrol_price(day, national, local, off[0] if off else None, minimum)
         if price is None:
             continue
-        miles = kwh * cfg['chargeEfficiency'] * cfg['milesPerKwh']
+        miles = kwh * cfg['chargeEfficiency'] * miles_per_kwh_on(cfg, day)
         litres = miles / cfg['mpg'] * LITRES_PER_GALLON
         m = months.setdefault(day[:7], _month(day[:7]))
         m['kwh'] += kwh
@@ -332,8 +345,10 @@ def print_report(result: dict, cfg: dict, today: date | None = None):
         return
     t, y = total(months), last_12(months, today)
     stations = len(cfg['stations'])
-    print('\nEV VS PETROL  (home charging vs a %g mpg petrol car; EVs %g mi/kWh at %d%% charging efficiency)'
-          % (cfg['mpg'], cfg['milesPerKwh'], round(cfg['chargeEfficiency'] * 100)))
+    swing = cfg.get('seasonalSwing') or 0.0
+    print('\nEV VS PETROL  (home charging vs a %g mpg petrol car; EVs %g mi/kWh%s at %d%% charging efficiency)'
+          % (cfg['mpg'], cfg['milesPerKwh'], ' ±%d%% by season' % round(swing * 100) if swing else '',
+             round(cfg['chargeEfficiency'] * 100)))
     print(f"  {'Month':8}{'kWh':>7}{'Miles':>8}{'EV £':>9}{'Petrol £':>10}{'p/L':>8}{'Saved £':>9}")
     for m in months:
         ppl = m['petrol_cost'] * 100 / m['litres'] if m['litres'] else 0

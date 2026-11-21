@@ -30,6 +30,12 @@ data class EvSavingsUiState(
     val receipts: List<com.richw.sunsynk.api.PublicCharge> = emptyList(),   // downloaded Electroverse receipts
     val localPence: Map<String, Double> = emptyMap(),   // local petrol p/litre by date, for the public charges' estimates
     val error: String? = null,
+    /** Odometer readings from the OBD app, and the estimate checked against them (null = not available). */
+    val odometer: List<com.richw.sunsynk.analysis.OdoPoint> = emptyList(),
+    val mileage: com.richw.sunsynk.analysis.MileageComparison? = null,
+    val mileageNote: String? = null,
+    /** Where home charging's efficiency came from (per charge from the OBD app, or the setting). */
+    val efficiencyNote: String? = null,
 )
 
 /**
@@ -171,10 +177,23 @@ class EvSavingsViewModel(private val context: Context) : ViewModel() {
             Pair(EvSavings.parseNational(csv), h)
         }
         val daysFile = File(context.filesDir, "tariffDays.json")
+        var effNote: String? = null
         val (result, savedAt) = withContext(Dispatchers.Default) {
             val history = TariffHistoryDaysStore(context).load()
-            val home = if (history == null) emptyList()
+            val flat = if (history == null) emptyList()
                 else EvSavings.evDays(history, EvSavings.indraDailyKwh(File(context.filesDir, "indraData")))
+            // Each day's own charging efficiency from the OBD app's charges, where it has them.
+            val home = if (!cfg.perChargeEfficiency) { effNote = null; flat } else {
+                val got = com.richw.sunsynk.share.ChargeEfficiencySource.load(context)
+                val daily = EvSavings.dailyEfficiency(got.getOrNull().orEmpty())
+                val withEff = flat.map { d -> daily[d.date]?.let { d.copy(efficiency = it) } ?: d }
+                val n = withEff.filter { it.efficiency != null }
+                effNote = got.exceptionOrNull()?.let { "Per-charge efficiency unavailable (${it.message}); using %.1f%%".format(cfg.chargeEfficiency * 100) }
+                    ?: if (n.isEmpty()) "No per-charge efficiencies from the OBD app yet (open it once); using %.1f%%".format(cfg.chargeEfficiency * 100)
+                    else "Charging efficiency per charge from the OBD app on %d of %d home days (%.1f%% overall), %.1f%% on the rest".format(
+                        n.size, withEff.size, n.sumOf { it.kwh * it.efficiency!! } * 100 / n.sumOf { it.kwh }, cfg.chargeEfficiency * 100)
+                withEff
+            }
             receipts = com.richw.sunsynk.api.ElectroverseClient.loadCharges(File(context.filesDir, "electroverseData"))
             val public = EvSavings.publicDays(receipts, cfg.eurToGbp, cfg.customCharges, cfg.receiptEdits)
             val days = home + public
@@ -187,7 +206,13 @@ class EvSavingsViewModel(private val context: Context) : ViewModel() {
             Pair(EvSavings.calculate(days, cfg, national, local, stations.size), history?.savedAt)
         }
         lastDaysModified = maxOf(daysFile.lastModified(), File(context.filesDir, "electroverseData/payments.json").lastModified())
+        val odo = withContext(Dispatchers.IO) { com.richw.sunsynk.share.MileageSource.load(context) }
+        val points = odo.getOrNull().orEmpty()
+        val mileage = if (points.isEmpty()) null else
+            com.richw.sunsynk.analysis.MileageCheck.compare(result.months, points, EvSavings.ZONE, System.currentTimeMillis(), cfg.mileageFrom)
         _state.value = _state.value.copy(receipts = receipts, localPence = localPenceByDate, result = result, daysSavedAt = savedAt ?: "", petrolUpdated = fuel.lastUpdated(),
+            odometer = points, mileage = mileage, efficiencyNote = effNote,
+            mileageNote = odo.exceptionOrNull()?.let { "Odometer readings unavailable: ${it.message ?: it.javaClass.simpleName}" },
             error = if (savedAt == null) "Run the analysis first: it saves the charging days this uses" else null)
     }
 
