@@ -36,6 +36,11 @@ data class EvSavingsUiState(
     val mileageNote: String? = null,
     /** Where home charging's efficiency came from (per charge from the OBD app, or the setting). */
     val efficiencyNote: String? = null,
+    /** Each car's mi/kWh and swing fitted to its odometer gaps (car → fit). */
+    val fits: Map<String, com.richw.sunsynk.analysis.CarFit> = emptyMap(),
+    /** The OBD app's measured driving by car and month, and a note on the per-car split. */
+    val measured: List<com.richw.sunsynk.share.MeasuredMonth> = emptyList(),
+    val carNote: String? = null,
 )
 
 /**
@@ -183,10 +188,14 @@ class EvSavingsViewModel(private val context: Context) : ViewModel() {
             val flat = if (history == null) emptyList()
                 else EvSavings.evDays(history, EvSavings.indraDailyKwh(File(context.filesDir, "indraData")))
             // Each day's own charging efficiency from the OBD app's charges, where it has them.
-            val home = if (!cfg.perChargeEfficiency) { effNote = null; flat } else {
-                val got = com.richw.sunsynk.share.ChargeEfficiencySource.load(context)
-                val daily = EvSavings.dailyEfficiency(got.getOrNull().orEmpty())
-                val withEff = flat.map { d -> daily[d.date]?.let { d.copy(efficiency = it) } ?: d }
+            val got = com.richw.sunsynk.share.ChargeEfficiencySource.load(context)
+            obdCharges = got.getOrNull().orEmpty()
+            val shares = EvSavings.dailyCarShares(obdCharges)
+            val withCars = flat.map { d -> shares[d.date]?.let { d.copy(cars = it) } ?: d }
+            homeDays = withCars
+            val home = if (!cfg.perChargeEfficiency) { effNote = null; withCars } else {
+                val daily = EvSavings.dailyEfficiency(obdCharges)
+                val withEff = withCars.map { d -> daily[d.date]?.let { d.copy(efficiency = it) } ?: d }
                 val n = withEff.filter { it.efficiency != null }
                 effNote = got.exceptionOrNull()?.let { "Per-charge efficiency unavailable (${it.message}); using %.1f%%".format(cfg.chargeEfficiency * 100) }
                     ?: if (n.isEmpty()) "No per-charge efficiencies from the OBD app yet (open it once); using %.1f%%".format(cfg.chargeEfficiency * 100)
@@ -203,17 +212,82 @@ class EvSavingsViewModel(private val context: Context) : ViewModel() {
             localPenceByDate = EvSavings.localPrices(public.map { it.date }.toSet() +
                 cfg.customCharges.map { it.date } + receipts.map { it.start.atZone(EvSavings.ZONE).toLocalDate().toString() },
                 national, local, stations.size)
-            Pair(EvSavings.calculate(days, cfg, national, local, stations.size), history?.savedAt)
+            measuredMonths = com.richw.sunsynk.share.DrivingEfficiencySource.load(context).getOrNull().orEmpty()
+            val measured = com.richw.sunsynk.share.DrivingEfficiencySource.byMonth(measuredMonths)
+            publicDays = public
+            Pair(EvSavings.calculate(days, cfg, national, local, stations.size, measured = measured), history?.savedAt)
         }
         lastDaysModified = maxOf(daysFile.lastModified(), File(context.filesDir, "electroverseData/payments.json").lastModified())
         val odo = withContext(Dispatchers.IO) { com.richw.sunsynk.share.MileageSource.load(context) }
         val points = odo.getOrNull().orEmpty()
         val mileage = if (points.isEmpty()) null else
             com.richw.sunsynk.analysis.MileageCheck.compare(result.months, points, EvSavings.ZONE, System.currentTimeMillis(), cfg.mileageFrom)
+        val fits = withContext(Dispatchers.Default) { fitCars(cfg, points) }
+        val assigned = obdCharges.filter { it.car != null }.sumOf { it.wallKwh }
+        val carNote = if (obdCharges.isEmpty()) "No charges from the OBD app, so no split between the cars"
+            else "The OBD app assigns %.0f of %.0f kWh of home charging to a car".format(assigned, obdCharges.sumOf { it.wallKwh })
         _state.value = _state.value.copy(receipts = receipts, localPence = localPenceByDate, result = result, daysSavedAt = savedAt ?: "", petrolUpdated = fuel.lastUpdated(),
-            odometer = points, mileage = mileage, efficiencyNote = effNote,
+            odometer = points, mileage = mileage, efficiencyNote = effNote, fits = fits, measured = measuredMonths, carNote = carNote,
             mileageNote = odo.exceptionOrNull()?.let { "Odometer readings unavailable: ${it.message ?: it.javaClass.simpleName}" },
             error = if (savedAt == null) "Run the analysis first: it saves the charging days this uses" else null)
+    }
+
+    @Volatile private var obdCharges: List<com.richw.sunsynk.analysis.ChargeEfficiency> = emptyList()
+    @Volatile private var measuredMonths: List<com.richw.sunsynk.share.MeasuredMonth> = emptyList()
+    @Volatile private var publicDays: List<com.richw.sunsynk.analysis.EvDay> = emptyList()
+    @Volatile private var homeDays: List<com.richw.sunsynk.analysis.EvDay> = emptyList()
+
+    /**
+     * Each car's mi/kWh and swing fitted to its odometer gaps, from the OBD app's charges (pack kWh =
+     * wall × efficiency, by car), public charging (the Kona: the Fiat is never charged away) and any
+     * before-charger entries with a car, over the time the OBD app's charges cover.
+     */
+    private fun fitCars(cfg: EvSavingsConfig, points: List<com.richw.sunsynk.analysis.OdoPoint>):
+            Map<String, com.richw.sunsynk.analysis.CarFit> {
+        if (obdCharges.isEmpty() || points.isEmpty()) return emptyMap()
+        val fit = com.richw.sunsynk.analysis.MileageFit
+        // Before a car arrived (its "start" reading) the other had all the charging: charging with no
+        // car goes to the only car there was, where there was only one.
+        val arrived = points.groupBy { it.car }.mapValues { (_, p) -> p.filter { it.source == "start" }.minOfOrNull { it.timeMs } ?: Long.MIN_VALUE }
+        fun soleCar(car: String?, ms: Long) = car ?: arrived.filterValues { it <= ms }.keys.singleOrNull()
+        val obdEnergy = obdCharges.filter { it.wallKwh > 0 }.map { c ->
+            val a = c.powerOnMs ?: c.startMs; val b = c.powerOffMs ?: c.endMs ?: a
+            com.richw.sunsynk.analysis.PackEnergy(soleCar(c.car, (a + b) / 2), (a + b) / 2, c.wallKwh * c.efficiency)
+        }
+        // Home days the OBD app has no charge for (its list starts later than the charger's records).
+        val gapDays = homeDays.filter { it.cars == null && it.kwh > 0 }.map { d ->
+            val t = fit.noon(d.date)
+            com.richw.sunsynk.analysis.PackEnergy(soleCar(null, t), t, d.kwh * (d.efficiency ?: cfg.chargeEfficiency))
+        }
+        val energy = obdEnergy + gapDays + publicDays.map { com.richw.sunsynk.analysis.PackEnergy("kona", fit.noon(it.date), it.kwh * (it.toBattery ?: fit.DC_TO_BATTERY)) } +
+            cfg.beforeCharger.filter { it.car != null }.map {
+                com.richw.sunsynk.analysis.PackEnergy(it.car, fit.noon(it.date ?: "${it.month}-15"), it.kwh * cfg.chargeEfficiency)
+            }
+        // From the start of the month of the first charging on record (charger, OBD app or a before-charger month given a car).
+        val first = energy.minOf { it.timeMs }
+        val from = java.time.YearMonth.from(java.time.Instant.ofEpochMilli(first).atZone(EvSavings.ZONE))
+            .atDay(1).atStartOfDay(EvSavings.ZONE).toInstant().toEpochMilli()
+        val to = obdCharges.maxOf { it.powerOffMs ?: it.endMs ?: it.startMs }
+        val measured = com.richw.sunsynk.share.DrivingEfficiencySource.byMonth(measuredMonths)
+        val gaps = fit.gaps(points, energy, from, to) { car, ms ->
+            EvSavings.milesPerKwhFor(cfg, car, java.time.Instant.ofEpochMilli(ms).atZone(EvSavings.ZONE).toLocalDate().toString(), measured)
+        }
+        return gaps.mapNotNull { (car, g) ->
+            val swingNow = cfg.cars.firstOrNull { it.car == car && cfg.perCarMileage }?.seasonalSwing ?: cfg.seasonalSwing
+            fit.fit(car, g, energy, swingNow)?.let { car to it }
+        }.toMap()
+    }
+
+    /** Adopt the fitted per-car values (and switch per-car on). */
+    fun useFits() {
+        val f = _state.value.fits
+        if (f.isEmpty()) return
+        val cfg = _state.value.config
+        val cars = (cfg.cars.filter { it.car !in f } + f.values.map {
+            com.richw.sunsynk.analysis.CarMileage(it.car, Math.round(it.milesPerKwh * 100) / 100.0, Math.round(it.seasonalSwing * 100) / 100.0,
+                cfg.cars.firstOrNull { c -> c.car == it.car }?.mpg)   // keep the petrol mpg already set
+        }).sortedBy { it.car }
+        saveConfig(cfg.copy(perCarMileage = true, cars = cars))
     }
 
     class Factory(private val context: Context) : ViewModelProvider.Factory {

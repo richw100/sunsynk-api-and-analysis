@@ -60,7 +60,7 @@ fun EvSavingsScreen(vm: EvSavingsViewModel) {
                 items(r.months.reversed()) { MonthRow(it) }
             }
             state.notice?.let { n -> item { Text(n, style = MaterialTheme.typography.bodyMedium) } }
-            if (r != null && (state.mileage != null || state.mileageNote != null)) item { MileageCard(state) }
+            if (r != null && (state.mileage != null || state.mileageNote != null)) item { MileageCard(state, vm::useFits) }
             item { PublicCard(state, vm) }
             item { SettingsCard(state, vm) }
         }
@@ -146,7 +146,7 @@ private fun MonthRow(m: EvMonth) {
 
 /** Estimated (charging) miles per month against the odometer readings shared by the OBD app. */
 @Composable
-private fun MileageCard(state: EvSavingsUiState) {
+private fun MileageCard(state: EvSavingsUiState, onUse: () -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     val r = state.result ?: return
     val c = state.mileage
@@ -162,7 +162,11 @@ private fun MileageCard(state: EvSavingsUiState) {
                 Text("Over %s–%s the odometers show %,.0f miles; charging estimates %,.0f (%+.1f%%).".format(
                     c.from, c.to, c.odometer, c.estimated, d), style = MaterialTheme.typography.bodyMedium)
             }
+            state.carNote?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            if (state.fits.isNotEmpty()) FitSection(state, onUse)
             if (!open) return@Column
+            if (state.fits.isNotEmpty()) FitGaps(state)
+            MeasuredSection(state)
             Text("Months: estimate vs odometer. ~ = spread across readings over ${com.richw.sunsynk.analysis.MileageCheck.MAX_GAP_DAYS} " +
                 "days apart, so only the total over the gap is exact; ? = not every car's odometer covers the month. " +
                 "Charging often lands a day after the driving, so single months can differ either way.",
@@ -203,6 +207,54 @@ private fun MileageCard(state: EvSavingsUiState) {
     }
 }
 
+private fun carLabel(car: String) = when (car) { "kona" -> "Kona"; "fiat500e" -> "Fiat 500e"; else -> car }
+
+/** Each car's mi/kWh and swing fitted to its own odometer gaps, against the current settings, and a button to use them. */
+@Composable
+private fun FitSection(state: EvSavingsUiState, onUse: () -> Unit) {
+    HorizontalDivider()
+    Text("Per car, fitted to each car's odometer readings", style = MaterialTheme.typography.labelLarge)
+    state.fits.values.sortedBy { it.car }.forEach { f ->
+        Text(carLabel(f.car), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+        Text("%d gaps, %,.0f odometer miles. Current settings: %,.0f (%+.1f%%; ±%.1f%% per gap).".format(
+            f.gaps.size, f.odoMiles, f.estMiles, (f.estMiles - f.odoMiles) * 100 / f.odoMiles, f.rmsPctNow),
+            style = MaterialTheme.typography.bodySmall)
+        Text("Recommended: %.2f mi/kWh, swing ±%.0f%%%s → %,.0f (%+.1f%%; ±%.1f%% per gap).".format(
+            f.milesPerKwh, f.seasonalSwing * 100, if (f.swingFitted) "" else " (kept: the gaps don't span the seasons enough to fit it)",
+            f.fitMiles, (f.fitMiles - f.odoMiles) * 100 / f.odoMiles, f.rmsPctFit),
+            style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+    }
+    Text("Battery-side mi/kWh. Public charging counts as the Kona's: %.0f%% of a rapid charge's kWh into the battery, %.0f%% of AC (%.0f%% when slow; by each receipt's average power), all of a charge worked out from the car's own %%; a change in charge level between readings is allowed for where both have one."
+        .format(com.richw.sunsynk.analysis.MileageFit.DC_TO_BATTERY * 100, com.richw.sunsynk.analysis.MileageFit.AC_TO_BATTERY * 100,
+            com.richw.sunsynk.analysis.MileageFit.SLOW_AC_TO_BATTERY * 100), style = MaterialTheme.typography.bodySmall)
+    Button(onClick = onUse) { Text("Use these per-car values") }
+}
+
+/** The gaps behind the fit: dates, odometer miles, and what the current settings and the fit give. */
+@Composable
+private fun FitGaps(state: EvSavingsUiState) {
+    val fmt = DateTimeFormatter.ofPattern("d MMM yy")
+    fun d(ms: Long) = fmt.format(Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()))
+    state.fits.values.sortedBy { it.car }.forEach { f ->
+        Text("${carLabel(f.car)} gaps: odometer / now / fitted", style = MaterialTheme.typography.labelMedium)
+        f.gaps.forEach { g ->
+            Text("%s–%s  %,.0f / %,.0f / %,.0f%s".format(d(g.fromMs), d(g.toMs), g.odoMiles, g.estMiles, g.fitMiles,
+                if (g.socKnown) "" else " (no charge level)"), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** What the OBD app measured, by car and month. */
+@Composable
+private fun MeasuredSection(state: EvSavingsUiState) {
+    if (state.measured.isEmpty()) return
+    Text("Measured by the OBD app (battery side, net of regen)", style = MaterialTheme.typography.labelMedium)
+    state.measured.groupBy { it.car }.forEach { (car, ms) ->
+        Text("%s: %s".format(carLabel(car), ms.joinToString(", ") { "%s %.2f (%,.0f mi)".format(it.month, it.milesPerKwh, it.miles) }),
+            style = MaterialTheme.typography.bodySmall)
+    }
+}
+
 @Composable
 private fun SettingsCard(state: EvSavingsUiState, vm: EvSavingsViewModel) {
     var open by rememberSaveable { mutableStateOf(state.stations.isEmpty()) }
@@ -231,7 +283,19 @@ private fun CarFields(cfg: EvSavingsConfig, onSave: (EvSavingsConfig) -> Unit) {
     var eff by remember(cfg) { mutableStateOf((cfg.chargeEfficiency * 100).toString()) }
     var swing by remember(cfg) { mutableStateOf("%.0f".format(cfg.seasonalSwing * 100)) }
     var perCharge by remember(cfg) { mutableStateOf(cfg.perChargeEfficiency) }
-    var extra by remember(cfg) { mutableStateOf(cfg.beforeCharger.joinToString("\n") { "${it.month} ${it.kwh} ${it.rate}" }) }
+    var extra by remember(cfg) { mutableStateOf(cfg.beforeCharger.joinToString("\n") {
+        listOfNotNull(it.month, it.kwh, it.rate, it.car, it.date).joinToString(" ") }) }
+    var perCar by remember(cfg) { mutableStateOf(cfg.perCarMileage) }
+    var measured by remember(cfg) { mutableStateOf(cfg.measuredMilesPerKwh) }
+    fun carVal(car: String, f: (com.richw.sunsynk.analysis.CarMileage) -> Double, def: Double) =
+        cfg.cars.firstOrNull { it.car == car }?.let(f) ?: def
+    var konaMpk by remember(cfg) { mutableStateOf(carVal("kona", { it.milesPerKwh }, cfg.milesPerKwh).toString()) }
+    var konaSwing by remember(cfg) { mutableStateOf("%.0f".format(carVal("kona", { it.seasonalSwing }, cfg.seasonalSwing) * 100)) }
+    var fiatMpk by remember(cfg) { mutableStateOf(carVal("fiat500e", { it.milesPerKwh }, cfg.milesPerKwh).toString()) }
+    var fiatSwing by remember(cfg) { mutableStateOf("%.0f".format(carVal("fiat500e", { it.seasonalSwing }, cfg.seasonalSwing) * 100)) }
+    var konaMpg by remember(cfg) { mutableStateOf(carVal("kona", { it.mpg ?: cfg.mpg }, cfg.mpg).toString()) }
+    var fiatMpg by remember(cfg) { mutableStateOf(carVal("fiat500e", { it.mpg ?: cfg.mpg }, cfg.mpg).toString()) }
+    var mpgSwing by remember(cfg) { mutableStateOf("%.0f".format(cfg.mpgSwing * 100)) }
     val num = KeyboardOptions(keyboardType = KeyboardType.Decimal)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(mpg, { mpg = it }, Modifier.weight(1f), label = { Text("Petrol mpg") }, singleLine = true, keyboardOptions = num)
@@ -249,16 +313,55 @@ private fun CarFields(cfg: EvSavingsConfig, onSave: (EvSavingsConfig) -> Unit) {
             Text(if (s != null && m != null && s > 0) "EV mi/kWh is the year's average: %.2f in mid-July, %.2f in mid-January".format(
                 m * (1 + s / 100), m * (1 - s / 100)) else "0 = the same all year")
         })
-    OutlinedTextField(extra, { extra = it }, Modifier.fillMaxWidth(), label = { Text("Charging before the charger: month kWh p/kWh") },
-        minLines = 2)
+    OutlinedTextField(mpgSwing, { mpgSwing = it }, Modifier.fillMaxWidth(), label = { Text("Seasonal petrol mpg swing ±%") }, singleLine = true,
+        keyboardOptions = num, supportingText = {
+            Text("Home-charged miles only: public charging (long journeys) keeps its own mpg. 0 = the same all year")
+        })
+    Row(Modifier.fillMaxWidth().clickable { perCar = !perCar }, verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(perCar, { perCar = it })
+        Text("Separate figures for each car: its mi/kWh and swing, and the mpg of the petrol car it replaced " +
+            "(home charging split by the OBD app's charge assignments; unassigned and public charging use the settings above)",
+            style = MaterialTheme.typography.bodyMedium)
+    }
+    if (perCar) {
+        data class CarRow(val name: String, val mpk: Pair<String, (String) -> Unit>, val swing: Pair<String, (String) -> Unit>,
+                          val mpg: Pair<String, (String) -> Unit>)
+        listOf(CarRow("Kona", konaMpk to { v -> konaMpk = v }, konaSwing to { v -> konaSwing = v }, konaMpg to { v -> konaMpg = v }),
+            CarRow("Fiat 500e", fiatMpk to { v -> fiatMpk = v }, fiatSwing to { v -> fiatSwing = v }, fiatMpg to { v -> fiatMpg = v }))
+            .forEach { c ->
+                Text(c.name, style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(c.mpk.first, c.mpk.second, Modifier.weight(1f), label = { Text("mi/kWh") }, singleLine = true, keyboardOptions = num)
+                    OutlinedTextField(c.swing.first, c.swing.second, Modifier.weight(1f), label = { Text("swing ±%") }, singleLine = true, keyboardOptions = num)
+                    OutlinedTextField(c.mpg.first, c.mpg.second, Modifier.weight(1f), label = { Text("petrol mpg") }, singleLine = true, keyboardOptions = num)
+                }
+            }
+    }
+    Row(Modifier.fillMaxWidth().clickable { measured = !measured }, verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(measured, { measured = it })
+        Text("Use the OBD app's measured mi/kWh for a car's month when it logged at least %.0f miles of it"
+            .format(com.richw.sunsynk.share.DrivingEfficiencySource.MIN_MILES), style = MaterialTheme.typography.bodyMedium)
+    }
+    OutlinedTextField(extra, { extra = it }, Modifier.fillMaxWidth(),
+        label = { Text("Charging before the charger: month kWh p/kWh [car] [date]") },
+        supportingText = { Text("e.g. 2026-08 42.9 3.99 kona 2026-08-25 (car and date optional)") }, minLines = 2)
     val parsed = runCatching {
         cfg.copy(mpg = mpg.toDouble(), milesPerKwh = mpk.toDouble(), chargeEfficiency = eff.toDouble() / 100,
             perChargeEfficiency = perCharge,
             seasonalSwing = swing.toDouble().also { require(it in 0.0..50.0) } / 100,
+            mpgSwing = mpgSwing.toDouble().also { require(it in 0.0..50.0) } / 100,
+            perCarMileage = perCar, measuredMilesPerKwh = measured,
+            cars = if (!perCar) cfg.cars else listOf(
+                com.richw.sunsynk.analysis.CarMileage("fiat500e", fiatMpk.toDouble(), fiatSwing.toDouble().also { require(it in 0.0..50.0) } / 100,
+                    fiatMpg.toDouble().also { require(it > 0) }),
+                com.richw.sunsynk.analysis.CarMileage("kona", konaMpk.toDouble(), konaSwing.toDouble().also { require(it in 0.0..50.0) } / 100,
+                    konaMpg.toDouble().also { require(it > 0) })),
             beforeCharger = extra.lines().filter { it.isNotBlank() }.map { l ->
-                val (m, k, p) = l.trim().split(Regex("\\s+"))
-                require(Regex("\\d{4}-\\d{2}").matches(m))
-                ExtraCharge(m, k.toDouble(), p.toDouble())
+                val t = l.trim().split(Regex("\\s+"))
+                require(t.size in 3..5 && Regex("\\d{4}-\\d{2}").matches(t[0]))
+                val car = t.getOrNull(3)?.also { require(it in listOf("kona", "fiat500e")) }
+                val date = t.getOrNull(4)?.also { require(Regex("\\d{4}-\\d{2}-\\d{2}").matches(it) && it.startsWith(t[0])) }
+                ExtraCharge(t[0], t[1].toDouble(), t[2].toDouble(), car, date)
             })
     }.getOrNull()
     Button(onClick = { parsed?.let(onSave) }, enabled = parsed != null && parsed != cfg) { Text("Save") }
