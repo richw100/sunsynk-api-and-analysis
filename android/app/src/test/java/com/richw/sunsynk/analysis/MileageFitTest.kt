@@ -101,4 +101,21 @@ class MileageFitTest {
         assertEquals(38.0 * 0.94, EvSavings.mpgFor(swung, "kona", "2026-01-15"), 0.05)
         assertEquals(38.0 * 1.06, EvSavings.mpgFor(swung, "kona", "2026-07-15"), 0.05)
     }
+
+    @Test fun aMonthsChargesAddUpToTheMonth() {
+        val national = listOf(LocalDate.of(2026, 3, 1) to 150.0)
+        val days = listOf(
+            EvDay("2026-03-02", 20.0, 1.0, cars = mapOf("kona" to 1.0)),
+            EvDay("2026-03-05", 12.0, 0.6, cars = mapOf("kona" to 0.5, "fiat500e" to 0.5)),
+            EvDay("2026-03-09", 30.0, 12.0, public = true, toBattery = 0.95, label = "Somewhere services"))
+        val cfg = EvSavingsConfig(perCarMileage = true, cars = listOf(CarMileage("kona", 3.8, 0.0, 38.0), CarMileage("fiat500e", 3.6, 0.0, 47.7)))
+        val r = EvSavings.calculate(days, cfg, national, emptyMap(), 0, today = LocalDate.of(2026, 3, 31))
+        val m = r.months.single(); val d = r.details.getValue("2026-03")
+        assertEquals(3, d.size)
+        assertEquals(m.miles, d.sumOf { it.miles }, 1e-9)
+        assertEquals(m.petrolCost, d.sumOf { it.petrolCost }, 1e-9)
+        assertEquals(m.evCost, d.sumOf { it.cost }, 1e-9)
+        assertEquals("Somewhere services", d.last().label)
+        assertTrue(d.last().public)
+    }
 }

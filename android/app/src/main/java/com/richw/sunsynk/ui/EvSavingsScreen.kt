@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.richw.sunsynk.EvSavingsUiState
 import com.richw.sunsynk.EvSavingsViewModel
+import com.richw.sunsynk.analysis.ChargeDetail
 import com.richw.sunsynk.analysis.EvMonth
 import com.richw.sunsynk.analysis.EvSavingsConfig
 import com.richw.sunsynk.analysis.CustomCharge
@@ -41,6 +42,8 @@ private fun pence(v: Double) = "%.1fp".format(v)
 fun EvSavingsScreen(vm: EvSavingsViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.onShown() }
+    // Months opened to show their charges.
+    var openMonths by rememberSaveable { mutableStateOf(listOf<String>()) }
     Scaffold(topBar = {
         TopAppBar(title = { Text("EV vs petrol") }, actions = {
             TextButton(onClick = { vm.refresh(force = true) }, enabled = state.busy == null) { Text("Refresh") }
@@ -57,7 +60,13 @@ fun EvSavingsScreen(vm: EvSavingsViewModel) {
             if (r != null && r.months.isNotEmpty()) {
                 item { SummaryCard(state) }
                 item { MonthHeader() }
-                items(r.months.reversed()) { MonthRow(it) }
+                items(r.months.reversed(), key = { it.month }) { m ->
+                    val open = m.month in openMonths
+                    Column {
+                        MonthRow(m, open) { openMonths = if (open) openMonths - m.month else openMonths + m.month }
+                        if (open) MonthDetails(r.details[m.month].orEmpty(), m)
+                    }
+                }
             }
             state.notice?.let { n -> item { Text(n, style = MaterialTheme.typography.bodyMedium) } }
             if (r != null && (state.mileage != null || state.mileageNote != null)) item { MileageCard(state, vm::useFits) }
@@ -95,7 +104,10 @@ private fun SummaryCard(state: EvSavingsUiState) {
             }
             if (y.days > 0) Text("Last 12 full months: ${money(y.saved)} saved over %,.0f miles".format(y.miles),
                 style = MaterialTheme.typography.bodyMedium)
-            state.mileage?.let { c -> c.diffPct?.let { d ->
+            betweenReadings(state)?.let { (odo, est, span) ->
+                Text("Odometers: %,.0f miles between readings %s vs %,.0f estimated (%+.1f%%)".format(odo, span, est, (est - odo) * 100 / odo),
+                    style = MaterialTheme.typography.bodySmall)
+            } ?: state.mileage?.let { c -> c.diffPct?.let { d ->
                 Text("Odometers: %,.0f miles %s–%s vs %,.0f estimated (%+.1f%%)".format(c.odometer, c.from, c.to, c.estimated, d),
                     style = MaterialTheme.typography.bodySmall)
             } }
@@ -129,13 +141,54 @@ private fun MonthHeader() {
             Text(h, Modifier.weight(w), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
         }
     }
+    Text("Tap a month to see its charges.", Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
+private val DAY_FMT = DateTimeFormatter.ofPattern("EEE d")
+
+private fun carName(car: String) = when (car) { "kona" -> "Kona"; "fiat500e" -> "Fiat"; "" -> "unassigned"; else -> car }
+
+/** A month's charges: each home charging day (with the OBD app's car split), public charge and
+ *  before-the-charger entry, with the miles, petrol and saving each was counted as. */
 @Composable
-private fun MonthRow(m: EvMonth) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+private fun MonthDetails(details: List<ChargeDetail>, m: EvMonth) {
+    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (details.isEmpty()) { Text("No charges recorded.", style = MaterialTheme.typography.bodySmall); return@Column }
+        details.forEach { d ->
+            val day = runCatching { java.time.LocalDate.parse(d.date).format(DAY_FMT) }.getOrDefault(d.date)
+            val who = when {
+                d.public -> d.label
+                d.cars == null -> d.label
+                d.cars.size == 1 -> "${d.label}: ${carName(d.cars.keys.first())}"
+                else -> "${d.label}: " + d.cars.entries.sortedByDescending { it.value }
+                    .joinToString(" + ") { "${carName(it.key)} %.0f%%".format(it.value * 100) }
+            }
+            val price = "%.1fp%s".format(d.pence, when (d.priceSource) {
+                "charge" -> ", its own price"; "local" -> " local"; else -> " UK avg adjusted" })
+            // Home: the charging efficiency used; public: the miles per kWh paid for that the miles come from.
+            val eff = if (d.public) (if (d.kwh > 0) ", %.2f mi/kWh".format(d.miles / d.kwh) else "")
+                else d.efficiency?.let { ", %.1f%% charging".format(it * 100) } ?: ""
+            Column {
+                Text("%s · %s%s".format(day, if (d.public) "Public: " else "", who), style = MaterialTheme.typography.labelMedium)
+                Text("%.1f kWh%s → %,.0f mi · %s vs %s petrol (%.1f L at %s) · saved %s".format(
+                    d.kwh, eff, d.miles, money2(d.cost), money2(d.petrolCost), d.litres, price, money2(d.saved)),
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        if (m.credit > 0 || m.reimbursed > 0) Text("Credits and repayments this month: %s (taken off the month's total, not any one charge)"
+            .format(money2(m.credit + m.reimbursed)), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+private fun money2(v: Double) = "£%,.2f".format(v)
+
+@Composable
+private fun MonthRow(m: EvMonth, open: Boolean, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 2.dp)) {
         val s = MaterialTheme.typography.bodySmall
-        Text(m.month, Modifier.weight(1.2f), style = s)
+        Text((if (open) "▾ " else "▸ ") + m.month, Modifier.weight(1.2f), style = s)
         Text("%,.0f".format(m.miles) + if (m.publicMiles > 0) "‡" else "", Modifier.weight(1f), style = s)
         Text(money(m.netCost) + if (m.credit > 0) "†" else "", Modifier.weight(1f), style = s)
         Text(money(m.petrolCost), Modifier.weight(1f), style = s)
@@ -158,9 +211,13 @@ private fun MileageCard(state: EvSavingsUiState, onUse: () -> Unit) {
             }
             state.mileageNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             if (c == null) return@Column
+            betweenReadings(state)?.let { (odo, est, span) ->
+                Text("Between each car's readings (%s) the odometers show %,.0f miles; charging estimates %,.0f (%+.1f%%). Allows for the battery's charge level at each reading where it was noted."
+                    .format(span, odo, est, (est - odo) * 100 / odo), style = MaterialTheme.typography.bodyMedium)
+            }
             c.diffPct?.let { d ->
-                Text("Over %s–%s the odometers show %,.0f miles; charging estimates %,.0f (%+.1f%%).".format(
-                    c.from, c.to, c.odometer, c.estimated, d), style = MaterialTheme.typography.bodyMedium)
+                Text("By calendar month %s–%s (odometers on a straight line between readings, so the ends are guesses): %,.0f miles vs %,.0f estimated (%+.1f%%).".format(
+                    c.from, c.to, c.odometer, c.estimated, d), style = MaterialTheme.typography.bodySmall)
             }
             state.carNote?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             if (state.fits.isNotEmpty()) FitSection(state, onUse)
@@ -205,6 +262,18 @@ private fun MileageCard(state: EvSavingsUiState, onUse: () -> Unit) {
             }
         }
     }
+}
+
+/**
+ * Both cars' odometer miles and estimated miles (with the current settings) over the gaps between
+ * their own readings, and the span they cover ("Feb 2025–Nov 2026"); null without per-car fits.
+ */
+private fun betweenReadings(state: EvSavingsUiState): Triple<Double, Double, String>? {
+    val gaps = state.fits.values.flatMap { it.gaps }
+    if (gaps.isEmpty()) return null
+    val fmt = DateTimeFormatter.ofPattern("MMM yyyy")
+    fun d(ms: Long) = fmt.format(Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()))
+    return Triple(gaps.sumOf { it.odoMiles }, gaps.sumOf { it.estMiles }, "${d(gaps.minOf { it.fromMs })}–${d(gaps.maxOf { it.toMs })}")
 }
 
 private fun carLabel(car: String) = when (car) { "kona" -> "Kona"; "fiat500e" -> "Fiat 500e"; else -> car }

@@ -109,7 +109,23 @@ data class EvDay(val date: String, val kwh: Double, val cost: Double, val public
                  /** Each car's share of the day's kWh ("" = not assigned), from the OBD app; null = unknown. */
                  val cars: Map<String, Double>? = null,
                  /** A public charge: the share of its kWh that reached the battery. */
-                 val toBattery: Double? = null)
+                 val toBattery: Double? = null,
+                 /** What to call it in the month's breakdown (a public charge's place; else worked out). */
+                 val label: String? = null)
+
+/** One row of a month's breakdown: a home charging day, a public charge or a before-the-charger month. */
+data class ChargeDetail(
+    val date: String, val label: String, val public: Boolean, val beforeCharger: Boolean,
+    val kwh: Double, val cost: Double, val miles: Double, val litres: Double, val petrolCost: Double,
+    /** Petrol price used, p/litre, and where it came from ("charge" = its own, "local", "national…"). */
+    val pence: Double, val priceSource: String,
+    /** Each car's share of a home day's charging, where the OBD app split it. */
+    val cars: Map<String, Double>? = null,
+    /** Charging efficiency used (home), or the share into the battery (public). */
+    val efficiency: Double? = null,
+) {
+    val saved get() = petrolCost - cost
+}
 
 /** One home charge's charging efficiency from the OBD app: measured, or its fitted model's estimate. */
 data class ChargeEfficiency(val id: String, val car: String?, val startMs: Long, val endMs: Long?,
@@ -150,6 +166,8 @@ data class EvSavingsResult(
     val latest: PetrolPrice?,
     /** How each repayment was counted (see [EvSavings.calculate]). */
     val repayments: List<RepaymentCalc> = emptyList(),
+    /** Month ("yyyy-MM") to its charges, oldest first. */
+    val details: Map<String, List<ChargeDetail>> = emptyMap(),
 ) {
     private fun sum(ms: List<EvMonth>) = EvMonth("", ms.sumOf { it.kwh }, ms.sumOf { it.miles }, ms.sumOf { it.evCost },
         ms.sumOf { it.litres }, ms.sumOf { it.petrolCost }, ms.sumOf { it.localDays }, ms.sumOf { it.days },
@@ -229,7 +247,7 @@ object EvSavings {
             gbp(r.cost, r.currency)?.let {
                 EvDay(r.date, r.kwh, it, public = true, mpg = r.mpg, milesPerKwh = r.milesPerKwh,
                     pence = r.fuelPrice?.let { p -> p * 100 * (if (r.fuelCurrency == "EUR") eurToGbp else 1.0) },
-                    toBattery = r.toBattery)
+                    toBattery = r.toBattery, label = r.name)
             }
         }
     }
@@ -470,14 +488,17 @@ object EvSavings {
         val min = minStations(stationCount)
         val off = offset(national, local, min)
         val all = days + cfg.beforeCharger.map {
-            EvDay(it.date ?: "${it.month}-15", it.kwh, it.kwh * it.rate / 100, cars = it.car?.let { c -> mapOf(c to 1.0) })
+            EvDay(it.date ?: "${it.month}-15", it.kwh, it.kwh * it.rate / 100, cars = it.car?.let { c -> mapOf(c to 1.0) },
+                label = "Before the charger" + (if (it.date == null) " (the month's bill)" else ""))
         }
         val months = sortedMapOf<String, MutableList<Pair<EvDay, PetrolPrice>>>()
         for (d in all) {
             val p = petrolPrice(d.date, national, local, off?.first, min) ?: continue
             months.getOrPut(d.date.substring(0, 7)) { mutableListOf() }.add(Pair(d, p))
         }
+        val details = HashMap<String, List<ChargeDetail>>()
         val rows = months.map { (m, list) ->
+            val detail = ArrayList<ChargeDetail>()
             var miles = 0.0; var litres = 0.0; var petrol = 0.0
             var pubMiles = 0.0; var pubPetrol = 0.0
             for ((d, p) in list) {
@@ -489,7 +510,12 @@ object EvSavings {
                 val pence = d.pence ?: (if (d.public) publicPence(cfg) else null) ?: p.pence
                 miles += mi; litres += l; petrol += l * pence / 100
                 if (d.public) { pubMiles += mi; pubPetrol += l * pence / 100 }
+                val before = !d.public && d.label != null
+                detail += ChargeDetail(d.date, d.label ?: "Home", d.public, before, d.kwh, d.cost, mi, l, l * pence / 100, pence,
+                    if (d.pence != null || (d.public && publicPence(cfg) != null)) "charge" else p.source,
+                    d.cars, if (d.public) d.toBattery else d.efficiency ?: cfg.chargeEfficiency)
             }
+            details[m] = detail.sortedBy { it.date }
             val pub = list.filter { it.first.public }.map { it.first }
             EvMonth(m, list.sumOf { it.first.kwh }, miles, list.sumOf { it.first.cost }, litres, petrol,
                 list.count { it.second.source == "local" }, list.size,
@@ -513,6 +539,6 @@ object EvSavings {
         }
         val latest = petrolPrice(today.toString(), national, local, off?.first, min)
             ?: local.entries.lastOrNull { it.value.first >= min }?.let { PetrolPrice(it.key, it.value.second, "local") }
-        return EvSavingsResult(rows.values.toList(), off?.first, off?.second ?: 0, latest, calcs)
+        return EvSavingsResult(rows.values.toList(), off?.first, off?.second ?: 0, latest, calcs, details)
     }
 }
