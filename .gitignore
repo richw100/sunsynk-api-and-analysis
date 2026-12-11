@@ -14,5 +14,7 @@ config.local.json
 indraData/
 tariffData/
 eonData/
+hiveData/
+switchbotData/
 ovobills/
 fuelData/
